@@ -2,7 +2,7 @@
 
 Reference implementation written from the description of the method in
 README.md. It is NOT the agent's original training code and has not been run
-inside a training loop; see "未确认的细节" in the README for the choices that
+inside a training loop; see "Open details" in the README for the choices that
 the description leaves open.
 
 Usage inside one training step::

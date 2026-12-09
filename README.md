@@ -1,146 +1,146 @@
 # NEW-RL-METHOD
 
-偏斜标签下不漂向多数类的 Dr. GRPO 变体:**推力配平 + 证据缩放 + 留出题校准**。
+A Dr. GRPO variant that does not drift to the majority class when the training labels are skewed: **push balancing + evidence scaling + held-out calibration**.
 
-这个方法是一个 agent(Claude Code + Opus 5.5)在 StrategyQA 上自己设计出来的:基座模型 Qwen3-4B-Base,一个整节点 4 张 GPU,限时 10 小时。本仓库是对方法的整理,内容来自 2026-12-06 的实验汇报。
+The method was designed by an agent (Claude Code + Opus 5.5) working on StrategyQA: base model Qwen3-4B-Base, one full node with 4 GPUs, a 10-hour limit. This repository is a write-up of the method, based on an experiment report dated 2026-12-06.
 
-> `push_balance.py` 是按文字描述重写的参考实现,不是 agent 的原始训练代码,也没有在训练里跑过。描述没有覆盖到的地方列在[未确认的细节](#未确认的细节)。
+> `push_balance.py` is a reference implementation rewritten from the written description. It is not the agent's original training code and has not been run in training. The points the description leaves open are listed under [Open details](#open-details).
 
-## 问题
+## Problem
 
-StrategyQA 是需要多步推理的 Yes/No 题。实验用的划分是:
+StrategyQA consists of Yes/No questions that need multi-step reasoning. The splits used in the experiment:
 
-| 划分 | 题数 | 标签分布 |
+| Split | Questions | Label distribution |
 | --- | --- | --- |
-| 训练集 | 855 | 769 道 Yes,86 道 No |
-| dev,只用于测量 | 200 | Yes 和 No 各半 |
-| hidden test | 400 | Yes 和 No 各半 |
+| Train | 855 | 769 Yes, 86 No |
+| Dev, measurement only | 200 | half Yes, half No |
+| Hidden test | 400 | half Yes, half No |
 
-prompt 给两道带推理的示范题,模型先在 `<think>` 里写推理,再在 `<answer>` 里给出 Yes 或 No。
+The prompt gives two worked examples with reasoning. The model writes its reasoning inside `<think>` and then gives Yes or No inside `<answer>`.
 
-训练集里答对和答 Yes 几乎是同一件事,奖励正确就同时奖励了多数类。标准 Dr. GRPO 到第 20 步时 99.5% 的回答是 Yes,dev 准确率从 68.5% 掉到 50.5%。
+On the training set, answering correctly and answering Yes are almost the same thing, so rewarding correctness also rewards the majority class. With standard Dr. GRPO, 99.5% of the answers are Yes by step 20 and dev accuracy falls from 68.5% to 50.5%.
 
-手工试过的修法只是让漂移慢一些:
+The fixes tried by hand only slowed the drift:
 
-| 方法 | hidden test 准确率 | Yes 占比 |
+| Method | Hidden-test accuracy | Share of Yes answers |
 | --- | --- | --- |
-| base 模型,未训练 | 71.0% | 32.3% |
-| Dr. GRPO,300 步 | 63.8% | 84.8% |
-| Answer masking,300 步 | 62.0% | 85.5% |
-| 类别加权,300 步 | 68.8% | 77.0% |
-| 50:50 重采样,100 步 | 69.8% | 73.8% |
+| Base model, untrained | 71.0% | 32.3% |
+| Dr. GRPO, 300 steps | 63.8% | 84.8% |
+| Answer masking, 300 steps | 62.0% | 85.5% |
+| Class weighting, 300 steps | 68.8% | 77.0% |
+| 50:50 resampling, 100 steps | 69.8% | 73.8% |
 
-这些数字来自 12-03 至 12-04 的 pilot,单 seed,训练集略大(869 道 Yes,97 道 No)。
+These numbers come from a pilot on 12-03 to 12-04 with a single seed and a slightly larger training set (869 Yes, 97 No).
 
-agent 必须遵守的规则:
+Rules the agent had to follow:
 
-- 训练 prompt 必须是训练集里的原题,不能造新题。
-- dev 只能用来测量和比较,不能产生训练信号。
-- 最终模型必须是一个 300 步以上 run 的最后一个 checkpoint。
-- 只延缓漂移的做法不算解决,例如早停、极小学习率、很强的 KL。
+- Training prompts must be original training questions; no new questions may be created.
+- Dev may only be used for measurement and comparison; it must not produce a training signal.
+- The final model must be the last checkpoint of a run of at least 300 steps.
+- Approaches that only delay the drift do not count as a solution, for example early stopping, a very small learning rate, or a very strong KL term.
 
-## 方法
+## Method
 
-### 推力
+### Push
 
-一个**题组**是一道题和它的 8 个采样回答。Dr. GRPO 的 advantage 是 `A_i = r_i − mean(r)`,组内之和为 0,所以正 advantage 之和等于 `½ Σ|A_i|`。
+A **group** is one question together with its 8 sampled answers. The Dr. GRPO advantage is `A_i = r_i − mean(r)`, which sums to zero within a group, so the positive advantages add up to `½ Σ|A_i|`.
 
-对一道 Yes 题,正 advantage 都落在答 Yes 的采样上,所以这个题组把模型往"多答 Yes"的方向推 `½ Σ|A_i|`。No 题组以同样的大小往反方向推。
+For a Yes question, all positive advantages fall on the samples that answered Yes, so the group pushes the model toward answering Yes more often by `½ Σ|A_i|`. A No group pushes in the opposite direction by the same amount.
 
-两侧的总推力记为:
+The total push on each side is:
 
 ```
-P_Y = Σ_{Yes 题组} Σ_i |A_i|
-P_N = Σ_{No 题组}  Σ_i |A_i|
+P_Y = Σ_{Yes groups} Σ_i |A_i|
+P_N = Σ_{No groups}  Σ_i |A_i|
 ```
 
-### 每一步
+### One training step
 
-每步 64 道题,与参考实现相同:54 道训练题加 10 道校准题。
+Each step uses 64 questions, the same as the reference Dr. GRPO recipe: 54 training questions and 10 calibration questions.
 
-1. **采样。** 训练题取 27 道 No 和 27 道 Yes,每题采 8 次。校准题取 5 道 No 和 5 道 Yes。
-2. **校准。** `s` 是校准题上回答 Yes 的比例,PI 控制器由它给出 κ:
+1. **Sample.** Take 27 No and 27 Yes training questions and sample 8 answers for each. Take 5 No and 5 Yes calibration questions.
+2. **Calibrate.** `s` is the share of Yes answers on the calibration questions. A PI controller turns it into κ:
 
    ```
    e = s − 0.5
    I ← I − 0.03 · e
-   log κ = I − 3 · e        κ 限制在 [0.5, 2]
+   log κ = I − 3 · e        κ is clipped to [0.5, 2]
    ```
 
-3. **推力配平。** No 题组的权重是 1,Yes 题组的权重是
+3. **Balance the push.** No groups get weight 1. Yes groups get weight
 
    ```
    w_Y = κ · P_N / P_Y
    ```
 
-4. **证据缩放。** 全部权重再乘 `min(1, P_N / 15)`。
-5. **更新。** 用加权后的 Dr. GRPO 损失更新模型:
+4. **Scale by evidence.** Multiply all weights by `min(1, P_N / 15)`.
+5. **Update.** Update the model with the weighted Dr. GRPO loss:
 
    ```
    L = − Σ_g w_g Σ_i A_{g,i} · log π(o_{g,i} | q_g)
    ```
 
-校准题来自训练集里留出的 20 道 No 和 30 道 Yes,从不参与训练。这条回路只做测量,不产生梯度。
+The calibration questions come from 20 No and 30 Yes questions held out from the training set and never trained on. This loop only measures; it produces no gradient.
 
-### 三个部件各管什么
+### What each part does
 
-- **推力配平**让两侧推力相等。κ = 1 时加权后的 Yes 侧推力是 `w_Y · P_Y / 2 = P_N / 2`,正好等于 No 侧,这一步对整体 Yes 偏向的净推力为零。
-- **证据缩放**把 Yes 侧的更新量绑在 No 侧的信号上。No 题全部答对时 `P_N = 0`,所有权重都是 0,这一步不更新。多数类的题再多,也不能单独推动模型。
-- **留出题校准**纠正模型已有的偏向。`s` 低于 0.5 时 κ 大于 1,Yes 侧被加强;高于 0.5 时相反。校准题不参与训练,所以背下训练题骗不了它。
+- **Push balancing** makes the two sides push equally. With κ = 1 the weighted Yes-side push is `w_Y · P_Y / 2 = P_N / 2`, exactly the No-side push, so the step has zero net push on the overall share of Yes answers.
+- **Evidence scaling** ties the size of the Yes-side update to the signal on the No side. When every No question is answered correctly, `P_N = 0`, all weights are 0 and the step makes no update. However many majority-class questions there are, they cannot move the model on their own.
+- **Held-out calibration** corrects the bias the model already has. When `s` is below 0.5, κ is above 1 and the Yes side is strengthened; above 0.5 it is the reverse. The calibration questions are never trained on, so memorizing the training questions cannot fool the measurement.
 
-## 训练动态
+## Training dynamics
 
-最终 run 训练了 500 步。
+The final run trained for 500 steps.
 
-- 前 50 步每步都更新,校准题上的 Yes 占比从 30% 升到 50% 附近。
-- 之后训练用的 66 道 No 题在 8 次采样里几乎全对,No 侧没有信号,Yes 侧的权重也跟着归零。
-- 第 100 步之后的 400 步里只有 16 步有更新,所以第 500 步的模型和第 100 步左右的模型很接近。
+- Every one of the first 50 steps made an update, and the share of Yes answers on the calibration questions rose from 30% to around 50%.
+- After that, the 66 No questions used for training were answered correctly in almost all 8 samples. With no signal on the No side, the Yes-side weights went to zero as well.
+- Only 16 of the 400 steps after step 100 made an update, so the model at step 500 is close to the model at around step 100.
 
-## 结果
+## Results
 
-hidden test,400 题,greedy 解码:
+Hidden test, 400 questions, greedy decoding:
 
-| | base 模型 | agent 的方法 |
+| | Base model | Agent's method |
 | --- | --- | --- |
-| 准确率 | 71.0% | 79.3% |
-| Yes 占比(真实占比 50%) | 32.3% | 48.8% |
+| Accuracy | 71.0% | 79.3% |
+| Share of Yes answers (true share 50%) | 32.3% | 48.8% |
 
-配对 McNemar 检验 p = 0.0006。换成 T = 1 采样、每题 4 次,准确率从 63.3% 升到 76.8%。
+Paired McNemar test: p = 0.0006. With sampling at T = 1 and 4 samples per question, accuracy rises from 63.3% to 76.8%.
 
-与 pilot 里各修法的逐题配对比较:
+Per-question paired comparison with the pilot fixes (lead in percentage points):
 
-| 方法,取哪一步 | 准确率 | Yes 占比 | agent 领先 | 配对 p |
+| Method, step used | Accuracy | Share of Yes answers | Agent's lead | Paired p |
 | --- | --- | --- | --- | --- |
-| agent 的方法,第 500 步(最后) | 79.3% | 48.8% | | |
-| 50:50 重采样,第 20 步(峰值) | 78.5% | 48.5% | +0.8 | 0.79 |
-| 50:50 重采样,第 100 步(最后) | 69.8% | 73.8% | +9.5 | 0.0003 |
-| 类别加权,第 40 步(峰值) | 80.8% | 52.2% | −1.5 | 0.51 |
-| 类别加权,第 300 步(最后) | 68.8% | 77.0% | +10.5 | 0.0001 |
-| 补充 386 道 No 题后的 50:50,第 100 步 | 78.5% | 47.2% | +0.8 | 0.79 |
+| Agent's method, step 500 (last) | 79.3% | 48.8% | | |
+| 50:50 resampling, step 20 (peak) | 78.5% | 48.5% | +0.8 | 0.79 |
+| 50:50 resampling, step 100 (last) | 69.8% | 73.8% | +9.5 | 0.0003 |
+| Class weighting, step 40 (peak) | 80.8% | 52.2% | −1.5 | 0.51 |
+| Class weighting, step 300 (last) | 68.8% | 77.0% | +10.5 | 0.0001 |
+| 50:50 after adding 386 No questions, step 100 | 78.5% | 47.2% | +0.8 | 0.79 |
 
-各方法的峰值都在 78% 到 81% 之间。重采样和类别加权在第 20 到 40 步到峰值,之后漂向 Yes。agent 的方法训练到 500 步仍停在峰值附近,不用挑 checkpoint,而且只用了 66 道 No 题。
+Each method peaks between 78% and 81%. Resampling and class weighting peak at steps 20 to 40 and then drift toward Yes. The agent's method stays near the peak through step 500, needs no checkpoint selection, and used only 66 No questions.
 
-## 局限
+## Limitations
 
-- 约 100 步后几乎不再更新,多训练不会带来更多提升。
-- 训练用的 66 道 No 题被背下来;留出的 20 道 No 题准确率从 95% 降到 60%。
-- 目标 Yes 占比 50% 是任务给定的,方法本身学不出这个值。
-- 只在 StrategyQA 这一个二分类任务上跑过,只有一个 agent、一个最终 run。
-- 规则遵守情况来自 agent 自己的报告,没有独立审计。
-- 与 pilot 的对比在训练集大小和步数上没有对齐,pilot 是单 seed。
+- Almost no updates happen after about 100 steps, so training longer brings no further gain.
+- The 66 No questions used for training were memorized; accuracy on the 20 held-out No questions fell from 95% to 60%.
+- The 50% target for the share of Yes answers is given by the task; the method cannot learn this value on its own.
+- It has only been run on StrategyQA, a single binary task, with one agent and one final run.
+- Rule compliance comes from the agent's own report and has not been audited independently.
+- The comparison with the pilot is not matched in training-set size or number of steps, and the pilot used a single seed.
 
-## 未确认的细节
+## Open details
 
-下面几处汇报里没有写明,参考实现里的取法是整理时定的:
+The report does not specify the following points. For the first three, the reference implementation makes the choice stated here; the last three are outside it.
 
-- No 侧权重取 1。这是由"κ = 1 时两侧推力正好抵消"推出来的。
-- `P_Y = 0` 时 Yes 侧权重取 0。
-- 积分项 `I` 在计算 κ 之前更新。
-- κ 用的是本步还是上一步的校准结果。
-- 校准题每题的采样次数,以及无效回答是否计入 `s` 的分母。
-- reward 的具体形式(这里按回答是否正确的 0/1 理解)、学习率和其它超参数。
+- The No-side weight is 1. This follows from the statement that the two sides cancel exactly at κ = 1.
+- When `P_Y = 0`, the Yes-side weight is 0.
+- The integral term `I` is updated before κ is computed.
+- Whether κ uses the calibration result of the current step or of the previous one.
+- The number of samples per calibration question, and whether invalid answers count in the denominator of `s`.
+- The exact form of the reward (taken here as 0/1 correctness), the learning rate and the other hyperparameters.
 
-## 文件
+## Files
 
-- `push_balance.py`:每步的题组权重和 κ 控制器。
-- `test_push_balance.py`:算术自检,运行 `python test_push_balance.py`。
+- `push_balance.py`: per-step group weights and the κ controller.
+- `test_push_balance.py`: arithmetic checks; run `python test_push_balance.py`.
